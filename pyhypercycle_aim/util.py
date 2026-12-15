@@ -6,7 +6,7 @@ import sys
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from pyhypercycle_aim.exceptions import AppException
 
@@ -70,7 +70,7 @@ def JSONResponseCORS(data, headers=None, costs=None, status_code=200):
     return JSONResponse(data, headers=headers, status_code=status_code)
 
 
-def HTMLResponseCORS(data, headers=None, costs=None):
+def HTMLResponseCORS(data, headers=None, costs=None, status_code=200):
     cors_headers = {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST",
@@ -84,7 +84,7 @@ def HTMLResponseCORS(data, headers=None, costs=None):
         headers['costs'] = json.dumps(costs)
     for key in cors_headers:
         headers[key] = cors_headers[key]
-    return HTMLResponse(data, headers=headers)
+    return HTMLResponse(data, headers=headers, status_code=status_code)
 
 def FileResponseCORS(filedata, filename, media_type=None, headers=None, costs=None, status_code=200):
     cors_headers = {
@@ -108,7 +108,8 @@ def FileResponseCORS(filedata, filename, media_type=None, headers=None, costs=No
     return Response(
         content=filedata,
         media_type=media_type,
-        headers=headers
+        headers=headers,
+        status_code=status_code
     )
 
 def handle_interrupt(signal, frame):

@@ -1,6 +1,7 @@
 import subprocess
 import os
 import errno
+import warnings
 from filelock import FileLock
 from pyhypercycle_aim.exceptions import DiskError
 
@@ -24,13 +25,16 @@ class DiskSpaceManager:
     def is_mounted(cls, disk_id):
         if not disk_id.isalnum():
             raise DiskError(f"Invalid disk_id {disk_id}: must be alpha-numeric.")
-   
+
         mp = f"/container_mount/disk_mounts/{disk_id}"
-        cmd = f"findmnt --target {mp}"
-        res = os.split(b'\n')[1].split()
-        if res[1] == b'/container_mount/virtual_disks/disk_{disk_id}.iso':
-            return True
-        return False
+        # Each disk has its own mount point, so "is anything mounted here" is the
+        # question that matters, and ismount answers it without shelling out.
+        #
+        # Comparing the mount source against the disk image does not work: these
+        # are loopback mounts, so findmnt reports /dev/loopN, and mapping that
+        # back to the backing file needs losetup. The original code tried the
+        # comparison and could never have matched.
+        return os.path.ismount(mp)
 
     @classmethod
     def add_disk(cls, block_size, count, disk_id, max_usage=None):
@@ -72,7 +76,7 @@ class DiskSpaceManager:
             raise DiskError(f"Invalid disk_id {disk_id}: must be alpha-numeric.")
    
         cmd = f"mount /container_mount/virtual_disks/disk_{disk_id}.iso /container_mount/disk_mounts/{disk_id}"
-        subprocess.check_outut(cmd, shell=True)
+        subprocess.check_output(cmd, shell=True)
 
     @classmethod
     def _unmount_disk(cls, disk_id):
@@ -80,7 +84,7 @@ class DiskSpaceManager:
             raise DiskError(f"Invalid disk_id {disk_id}: must be alpha-numeric.")
    
         cmd = f"umount /container_mount/disk_mounts/{disk_id}"
-        subprocess.check_outut(cmd, shell=True)
+        subprocess.check_output(cmd, shell=True)
 
     @classmethod
     def remove_disk(cls, disk_id):
@@ -88,7 +92,8 @@ class DiskSpaceManager:
             raise DiskError(f"Invalid disk_id {disk_id}: must be alpha-numeric.")
    
         cls._unmount_disk(disk_id)
-        os.remove(f"/container_mount/disk_mounts/{disk_id}")
+        # The mount point is a directory, so it needs rmdir rather than remove.
+        os.rmdir(f"/container_mount/disk_mounts/{disk_id}")
         os.remove(f"/container_mount/virtual_disks/disk_{disk_id}.iso")
 
     @classmethod
@@ -96,12 +101,27 @@ class DiskSpaceManager:
         ll = []
         total = 0
         for fn in os.listdir("/container_mount/virtual_disks/"):
+            # Skip the FileLock files add_disk leaves beside each image.
+            if not (fn.startswith("disk_") and fn.endswith(".iso")):
+                continue
             vd = f"/container_mount/virtual_disks/{fn}"
-            size = os.path.getsize(fn)
+            size = os.path.getsize(vd)
             total += size
             ll.append((fn.partition("_")[2].rpartition(".iso")[0], size))
         return {"total": total, "disks": ll}
 
 
 if os.path.exists("/container_mount/virtual_disks"):
-    DiskSpaceManager.update_disks()
+    # Re-mount any disk images left by a previous run. Mounting needs
+    # CAP_SYS_ADMIN, which an ordinary AIM container does not have, so a failure
+    # here is expected rather than exceptional: warn and carry on. Importing
+    # pyhypercycle_aim must not fail just because a disk image exists.
+    try:
+        DiskSpaceManager.update_disks()
+    except Exception as e:
+        warnings.warn(
+            f"Could not re-mount existing virtual disks: {e!r}. "
+            "Disk-backed endpoints will not work until this is resolved; "
+            "the container usually needs CAP_SYS_ADMIN or PRIVILEGED.",
+            RuntimeWarning,
+        )
