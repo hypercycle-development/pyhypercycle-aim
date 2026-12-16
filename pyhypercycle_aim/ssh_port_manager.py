@@ -1,4 +1,5 @@
 import os
+import pwd
 import subprocess
 import tempfile
 import base64
@@ -9,6 +10,19 @@ SSH_USER = "access"
 SSH_AUTH_KEYS = f"{SSH_USER_HOME}/.ssh/authorized_keys"
 SSHD_CONFIG = "/etc/ssh/sshd_config"
 INIT_MARKER_FILE = "/var/run/sshportmanager_initialized"
+
+
+def auth_keys_path(username):
+    """Where a given user's authorized_keys lives.
+
+    Every key used to be written to SSH_AUTH_KEYS, which is hardcoded to the
+    `access` account, whatever username was asked for. A key issued to a
+    shell-enabled `manager` therefore landed in the restricted account instead.
+    """
+    if not username.isalnum():
+        raise SSHPortManagerError("Username must be alpha-numeric.")
+    return f"/home/{username}/.ssh/authorized_keys"
+
 
 class SSHPortManager:
     @classmethod
@@ -40,20 +54,21 @@ class SSHPortManager:
         if options:
             option_str = ",".join(options) + " "
 
-        # Append to authorized_keys
-        with open(SSH_AUTH_KEYS, "a") as f:
+        # Append to the authorized_keys of the user the key was issued to.
+        with open(auth_keys_path(username), "a") as f:
             f.write(f"{option_str}{public_key}")
 
         return private_key
 
     @classmethod
-    def remove_key(cls, pubkey):
-        """Remove a public key from authorized_keys."""
-        if not os.path.exists(SSH_AUTH_KEYS):
+    def remove_key(cls, pubkey, username=SSH_USER):
+        """Remove a public key from a user's authorized_keys."""
+        keys_file = auth_keys_path(username)
+        if not os.path.exists(keys_file):
             return
-        with open(SSH_AUTH_KEYS, "r") as f:
+        with open(keys_file, "r") as f:
             lines = f.readlines()
-        with open(SSH_AUTH_KEYS, "w") as f:
+        with open(keys_file, "w") as f:
             for line in lines:
                 if pubkey.strip() not in line.strip():
                     f.write(line)
@@ -72,24 +87,34 @@ class SSHPortManager:
     def ensure_ssh_dir(cls, username):
         """Ensure the .ssh directory and authorized_keys exist."""
         if not username.isalnum():
-            raise SSHPortManager("Username must be alpha-numeric.")
+            raise SSHPortManagerError("Username must be alpha-numeric.")
         ssh_dir = f"/home/{username}/.ssh"
         authorized_keys = f"{ssh_dir}/authorized_keys"
 
         os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
         open(authorized_keys, "a").close()  # Touch file
         os.chmod(authorized_keys, 0o600)
-        os.chown(ssh_dir, os.getuid(), os.getgid())
-        os.chown(authorized_keys, os.getuid(), os.getgid())
+        # Owned by the user whose keys these are, not by whoever is running.
+        # sshd refuses a key file the account cannot read, and these calls used
+        # to chown to the caller, which is root.
+        entry = pwd.getpwnam(username)
+        os.chown(ssh_dir, entry.pw_uid, entry.pw_gid)
+        os.chown(authorized_keys, entry.pw_uid, entry.pw_gid)
 
     @classmethod
     def list_users(cls, users=None):
-        """List users with their public keys."""
+        """List users with their public keys.
+
+        `users` optionally restricts the result. It used to be overwritten by the
+        empty result dict on the first line, so the filter matched nothing and
+        the method always returned {}.
+        """
+        requested = users
         users = {}
         home_base = "/home"
 
         for username in os.listdir(home_base):
-            if users is not None and username not in users:
+            if requested is not None and username not in requested:
                 continue
             ssh_dir = os.path.join(home_base, username, ".ssh")
             auth_keys = os.path.join(ssh_dir, "authorized_keys")
@@ -104,9 +129,14 @@ class SSHPortManager:
 
     @classmethod
     def init(cls, ssh_port=4001):
-        if not os.path.exists(cls.INIT_MARKER_FILE):
+        # INIT_MARKER_FILE is a module constant, not a class attribute, so the
+        # old cls.INIT_MARKER_FILE raised AttributeError and init could never
+        # run at all. The test was also inverted -- it reported "already
+        # initialized" when the marker was ABSENT -- and the marker was never
+        # written, so a corrected test would have re-run setup on every start.
+        if os.path.exists(INIT_MARKER_FILE):
             print("SSHPortManager already initialized, skipping.")
-            return 
+            return
         ssh_port=int(ssh_port)
 
         """Prepare SSHD settings."""
@@ -127,10 +157,14 @@ class SSHPortManager:
             f.write("Subsystem sftp /usr/lib/openssh/sftp-server\n")
         
         os.makedirs("/var/run/sshd", exist_ok=True)
-        subprocess.run("systemctl restart sshd", shell=True, check=True)
+        # A container has no systemd, so `systemctl restart sshd` fails. Start
+        # the daemon directly; sshd backgrounds itself unless given -D.
+        subprocess.run(["/usr/sbin/sshd"], check=True)
 
-        # Write the marker file
-        with open(cls.INIT_MARKER_FILE, "w") as f:
-            f.write("initialized")
+        # Record that setup is done, so a restart does not append the same
+        # directives to sshd_config again. This write existed but used
+        # cls.INIT_MARKER_FILE, which raises, so the marker was never created.
+        with open(INIT_MARKER_FILE, "w") as f:
+            f.write(str(ssh_port))
 
 

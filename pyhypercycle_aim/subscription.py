@@ -107,9 +107,21 @@ class SubscriptionManager:
             await asyncio.sleep(1)
 
     @classmethod
-    def remove_callback(cls):
+    def remove_callback(cls, key):
+        """Called after an expired subscription with delete_on_expire is removed.
+
+        Takes the key, because check_subscription passes it. Without the
+        parameter the call raised TypeError rather than the NotImplementedError
+        that check_subscription catches, which killed subscription_loop for any
+        AIM that had not overridden this.
+
+        Note the subscription record is already gone by the time this runs, so
+        an override must derive what it needs from the key rather than reading
+        the record back.
+        """
         raise NotImplementedError()
 
     @classmethod
-    def expired_callback(cls):
+    def expired_callback(cls, key):
+        """Called when a subscription expires but is kept. See remove_callback."""
         raise NotImplementedError()
