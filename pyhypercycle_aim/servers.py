@@ -6,48 +6,96 @@ import uvicorn
 from pyhypercycle_aim.util import to_async, JSONResponseCORS, default_exception_handlers, \
     aim_uri
 from starlette.applications import Starlette
-from starlette.convertors import CONVERTOR_TYPES
 from starlette.routing import Route, WebSocketRoute
 
 
-#: Prefix marking an @aim_uri path as a regular expression rather than a literal.
+#: Prefix marking an @aim_uri path as a pattern rather than a literal.
 REGEX_URI_PREFIX = "re:"
 
 
-class RegexRoute(Route):
-    """A Route whose path is a raw regular expression.
+class UriPatternError(ValueError):
+    """A declared pattern is outside the grammar the Node Manager will match."""
 
-    An AIM declares one by prefixing its uri with ``re:``, for example
-    ``uri="re:/data/(?P<path>.*)"``. Starlette's own Route only accepts literal
-    paths with ``{param}`` placeholders, and asserts that the path begins with a
-    slash, so a regex has to be installed after construction rather than passed
-    in.
 
-    The pattern is anchored at the end, so it matches the whole path and agrees
-    with the Node Manager, which matches declared regex endpoints with
-    ``fullmatch``.
+# The placeholder spellings an AIM may use in a `re:` uri, and the Starlette
+# path parameter each becomes. Longest-first, so the named forms are recognised
+# before the bare ones. Starlette's own convertors are `{name}` -> `[^/]+` and
+# `{name:path}` -> `.*`, which is exactly this grammar.
+_PLACEHOLDERS = [
+    (re.compile(r"\(\?P<(?P<name>\w+)>\.\*\)"), "{{{name}:path}}"),
+    (re.compile(r"\(\?P<(?P<name>\w+)>\.\+\)"), "{{{name}:path}}"),
+    (re.compile(r"\(\?P<(?P<name>\w+)>\[\^/\]\+\)"), "{{{name}}}"),
+    (re.compile(r"\(\.\*\)"), "{{{name}:path}}"),
+    (re.compile(r"\(\.\+\)"), "{{{name}:path}}"),
+    (re.compile(r"\(\[\^/\]\+\)"), "{{{name}}}"),
+    (re.compile(r"\{(?P<name>\w+):path\}"), "{{{name}:path}}"),
+    (re.compile(r"\{(?P<name>\w+)\}"), "{{{name}}}"),
+]
+
+
+def pattern_to_starlette_path(pattern):
+    """Translate a `re:` pattern into Starlette's own path-parameter syntax.
+
+    WHY NOT JUST COMPILE THE REGEX. The same pattern is matched by the Node
+    Manager against caller-supplied paths, and Python's `re` is a backtracking
+    engine: a pattern with nested quantifiers takes exponential time to REJECT
+    an input, and cannot be interrupted, because `re` holds the GIL while
+    matching. The node therefore accepts only a restricted grammar that can be
+    matched in linear time. This function enforces the same grammar here, so an
+    AIM declaring something the node will never route fails at startup instead
+    of serving a path no request can reach.
+
+    Translating to `{name}` / `{name:path}` also means Starlette compiles the
+    pattern itself, from text it generated, rather than this library installing
+    a hand-built regex into a Route.
+
+    Unnamed groups get generated names, since Starlette requires every path
+    parameter to be named; the handler sees them in `request.path_params`.
     """
+    out = ""
+    rest = pattern
+    generated = 0
+    while rest:
+        for matcher, template in _PLACEHOLDERS:
+            found = matcher.match(rest)
+            if found:
+                name = found.groupdict().get("name")
+                if not name:
+                    name = f"group{generated}"
+                    generated += 1
+                out += template.format(name=name)
+                rest = rest[found.end():]
+                break
+        else:
+            char = rest[0]
+            if char in "()[]{}|+*?^$\\":
+                raise UriPatternError(
+                    f"unsupported construct {char!r} in endpoint uri "
+                    f"{REGEX_URI_PREFIX}{pattern!r}. The Node Manager matches a "
+                    "restricted pattern grammar: literal text, (.*), (.+), "
+                    "([^/]+), their (?P<name>...) forms, {name} and {name:path}."
+                )
+            out += char
+            rest = rest[1:]
+    return out
 
-    def __init__(self, pattern, endpoint, **kwargs):
-        # "/" is a throwaway path that satisfies Route's own validation; every
-        # field it derives is replaced below.
-        super().__init__("/", endpoint, **kwargs)
-        compiled = re.compile(pattern)
-        self.path = pattern
-        self.path_format = pattern
-        self.path_regex = re.compile(f"(?:{pattern})$")
-        # Named groups become path params. They arrive as strings; the AIM is
-        # responsible for validating them.
-        self.param_convertors = {
-            name: CONVERTOR_TYPES["str"] for name in compiled.groupindex
-        }
+
+def build_websocket_route(uri, endpoint, **kwargs):
+    """As build_route, for a websocket endpoint.
+
+    These used to get the raw "re:" string, so a websocket endpoint
+    declaring a pattern asserted at startup inside Starlette.
+    """
+    if uri.startswith(REGEX_URI_PREFIX):
+        uri = pattern_to_starlette_path(uri[len(REGEX_URI_PREFIX):])
+    return WebSocketRoute(uri, endpoint, **kwargs)
 
 
 def build_route(uri, endpoint, methods, **kwargs):
-    """Build the right Route type for an @aim_uri path."""
+    """Build the Route for an @aim_uri path, pattern or literal."""
     if uri.startswith(REGEX_URI_PREFIX):
-        pattern = uri[len(REGEX_URI_PREFIX):]
-        return RegexRoute(pattern, endpoint, methods=methods, **kwargs)
+        path = pattern_to_starlette_path(uri[len(REGEX_URI_PREFIX):])
+        return Route(path, endpoint, methods=methods, **kwargs)
     return Route(uri, endpoint, methods=methods, **kwargs)
 
 
@@ -91,7 +139,7 @@ class SimpleServer(BaseServer):
                     if ff._uri == "/manifest.json":
                         has_manifest_override = True
                     if "websocket" in [x.lower() for x in ff._methods]:
-                        routes.append(WebSocketRoute(ff._uri, ff, **ff._kwargs))
+                        routes.append(build_websocket_route(ff._uri, ff, **ff._kwargs))
                     else:
                         routes.append(build_route(ff._uri, ff, ff._methods, **ff._kwargs))
                     endpoints_manifest.append(ff._endpoint_manifest)
@@ -148,7 +196,7 @@ class SimpleQueue(BaseServer):
                     if ff._uri == "/manifest.json":
                         has_manifest_override = True
                     if "websocket" in [x.lower() for x in ff._methods]:
-                        routes.append(WebSocketRoute(ff._uri, ff, **ff._kwargs))
+                        routes.append(build_websocket_route(ff._uri, ff, **ff._kwargs))
                     else:
                         routes.append(build_route(ff._uri, ff, ff._methods, **ff._kwargs))
 
@@ -261,7 +309,7 @@ class AsyncQueue(BaseServer):
                     if ff._uri == "/manifest.json":
                         has_manifest_override = True
                     if "websocket" in [x.lower() for x in ff._methods]:
-                        routes.append(WebSocketRoute(ff._uri, ff, **ff._kwargs))
+                        routes.append(build_websocket_route(ff._uri, ff, **ff._kwargs))
                     else:
                         routes.append(build_route(ff._uri, ff, ff._methods, **ff._kwargs))
 

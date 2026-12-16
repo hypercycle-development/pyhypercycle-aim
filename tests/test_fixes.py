@@ -19,9 +19,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from pyhypercycle_aim import aim_uri, JSONResponseCORS  # noqa: E402
 from pyhypercycle_aim.servers import (  # noqa: E402
-    RegexRoute,
     SimpleServer,
+    UriPatternError,
     build_route,
+    pattern_to_starlette_path,
 )
 from pyhypercycle_aim.util import FileResponseCORS, HTMLResponseCORS  # noqa: E402
 
@@ -63,13 +64,40 @@ def test_regex_route_constructs():
     # Before the fix this raised at startup: Starlette's Route asserts the path
     # begins with "/", and "re:/data/..." does not.
     route = build_route("re:/data/(.*)", lambda r: None, ["GET"])
-    assert isinstance(route, RegexRoute)
+    assert route.path == "/data/{group0:path}"
 
 
-def test_plain_route_is_not_a_regex_route():
-    from starlette.routing import Route
+def test_plain_route_path_is_untouched():
     route = build_route("/plain", lambda r: None, ["GET"])
-    assert type(route) is Route
+    assert route.path == "/plain"
+
+
+@pytest.mark.parametrize("pattern,expected", [
+    ("/data/(.*)", "/data/{group0:path}"),
+    ("/data/(?P<path>.*)", "/data/{path:path}"),
+    ("/item/([^/]+)", "/item/{group0}"),
+    ("/item/(?P<id>[^/]+)", "/item/{id}"),
+    ("/item/{id}", "/item/{id}"),
+    ("/data/{path:path}", "/data/{path:path}"),
+    ("/a/(.*)/b/(.*)", "/a/{group0:path}/b/{group1:path}"),
+])
+def test_pattern_translation(pattern, expected):
+    assert pattern_to_starlette_path(pattern) == expected
+
+
+@pytest.mark.parametrize("pattern", [
+    "/data/(a+)+b",      # catastrophic backtracking, the reason for the grammar
+    "/data/(a|b)+c",
+    "/a|/b",
+    "/data/[0-9]+",
+    "/a(?=b)",
+    "/data/x?",
+])
+def test_patterns_outside_the_grammar_fail_at_startup(pattern):
+    # Loudly, so the author finds out now rather than shipping an endpoint the
+    # Node Manager will never route to them.
+    with pytest.raises(UriPatternError):
+        pattern_to_starlette_path(pattern)
 
 
 @pytest.mark.parametrize("path,expected", [
@@ -123,11 +151,37 @@ def test_html_response_honours_status_code():
 
 # --- disks (S2) ------------------------------------------------------------
 
-def test_importing_the_package_does_not_fail():
-    # The module used to run update_disks() at import time and propagate any
-    # failure, so importing the library broke once a disk image existed.
+def test_a_failing_remount_warns_instead_of_breaking_the_import(monkeypatch):
+    # The real defect: this ran unguarded at import and is_mounted always raised,
+    # so importing the library failed once a disk image existed. Asserting
+    # "import works" would be vacuous here -- /container_mount does not exist on
+    # a dev machine, so the guarded block never runs. This calls the guard.
+    import warnings as warnings_mod
+
     import pyhypercycle_aim.disks as disks
-    assert disks.DiskSpaceManager is not None
+    from pyhypercycle_aim.exceptions import DiskError
+
+    monkeypatch.setattr(disks.os.path, "exists", lambda p: True)
+    monkeypatch.setattr(
+        disks.DiskSpaceManager, "update_disks",
+        classmethod(lambda cls: (_ for _ in ()).throw(DiskError("mount refused"))))
+
+    with warnings_mod.catch_warnings(record=True) as caught:
+        warnings_mod.simplefilter("always")
+        disks.remount_existing_disks()  # must not raise
+
+    assert any("Could not re-mount" in str(w.message) for w in caught), \
+        f"expected a warning, got {[str(w.message) for w in caught]}"
+
+
+def test_remount_does_nothing_without_a_disk_directory(monkeypatch):
+    import pyhypercycle_aim.disks as disks
+    called = []
+    monkeypatch.setattr(disks.os.path, "exists", lambda p: False)
+    monkeypatch.setattr(disks.DiskSpaceManager, "update_disks",
+                        classmethod(lambda cls: called.append(True)))
+    disks.remount_existing_disks()
+    assert called == []
 
 
 def test_is_mounted_is_false_for_an_unmounted_path():
@@ -153,9 +207,17 @@ def test_list_disks_sizes_the_image_not_the_bare_filename(tmp_path, monkeypatch)
 
     real_listdir, real_getsize = os.listdir, os.path.getsize
     monkeypatch.setattr(os, "listdir", lambda p: real_listdir(str(vd)))
-    monkeypatch.setattr(
-        os.path, "getsize",
-        lambda p: real_getsize(str(vd / os.path.basename(p))))
+
+    def fake_getsize(path):
+        # Resolve only the absolute path the code is supposed to build. A bare
+        # filename must fail, or this test passes with the fix reverted -- which
+        # it did, because the old stub resolved anything by basename.
+        if not str(path).startswith("/container_mount/virtual_disks/"):
+            raise FileNotFoundError(
+                f"getsize called with {path!r}, not the full image path")
+        return real_getsize(str(vd / os.path.basename(path)))
+
+    monkeypatch.setattr(os.path, "getsize", fake_getsize)
 
     res = disks.DiskSpaceManager.list_disks()
     assert res["total"] == 3072

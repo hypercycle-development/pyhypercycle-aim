@@ -111,17 +111,33 @@ class DiskSpaceManager:
         return {"total": total, "disks": ll}
 
 
-if os.path.exists("/container_mount/virtual_disks"):
-    # Re-mount any disk images left by a previous run. Mounting needs
-    # CAP_SYS_ADMIN, which an ordinary AIM container does not have, so a failure
-    # here is expected rather than exceptional: warn and carry on. Importing
-    # pyhypercycle_aim must not fail just because a disk image exists.
+def remount_existing_disks():
+    """Re-mount any disk images left by a previous run of this AIM.
+
+    Called at import, because an AIM's handlers expect its disks to be there.
+    Mounting needs CAP_SYS_ADMIN, which an ordinary AIM container does not have,
+    so a failure here is expected rather than exceptional: warn and carry on.
+    Importing pyhypercycle_aim must not fail just because a disk image exists --
+    which it did, because this ran unguarded and `is_mounted` always raised.
+
+    A warning rather than an error has a consequence worth knowing: if the disk
+    cannot be mounted, the mount point is still an ordinary directory, so an AIM
+    that writes to it will succeed and store the data on the container's own
+    volume instead of inside the disk image, outside any size accounting.
+    """
+    if not os.path.exists("/container_mount/virtual_disks"):
+        return
     try:
         DiskSpaceManager.update_disks()
     except Exception as e:
         warnings.warn(
             f"Could not re-mount existing virtual disks: {e!r}. "
             "Disk-backed endpoints will not work until this is resolved; "
-            "the container usually needs CAP_SYS_ADMIN or PRIVILEGED.",
+            "the container usually needs CAP_SYS_ADMIN or PRIVILEGED. "
+            "Writes to the mount point will land on the container volume, "
+            "not in the disk image.",
             RuntimeWarning,
         )
+
+
+remount_existing_disks()
