@@ -1,3 +1,4 @@
+import os
 import sys
 import json
 import requests
@@ -12,9 +13,28 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 import argparse
 
+from pyhypercycle_aim.exceptions import AppException
+
+
+# A seed host is just a HyperCycle node used as an entry point for discovery -
+# it answers /rpc/search, /rpc/node/<address> and /rpc/aims, which the node
+# itself serves (controller_serve.py registers those three routes).
+#
+# This library shipped a bare AWS address that no longer exists. The node has
+# already moved to seed.hyperpg.site:80, so match it rather than inventing
+# something. Override with:
+#
+#     export HYPERCYCLE_SEED_HOSTS=host:port[,host:port...]
+#
+# or by assigning client_config["seed_hosts"]. ⚠️ The environment variable is
+# read at import time, so it has to be set before this module is imported;
+# assigning the list works at any point.
+DEFAULT_SEED_HOSTS = ["seed.hyperpg.site:80"]
 
 client_config = {
-    "seed_hosts": ["3.17.97.74:8000"],
+    "seed_hosts": [host.strip() for host in
+                   os.environ.get("HYPERCYCLE_SEED_HOSTS", "").split(",")
+                   if host.strip()] or list(DEFAULT_SEED_HOSTS),
     "driver": "ethereum",
     "rpc_provider": "https://eth.llamarpc.com",
     "network": "mainnet"
@@ -93,6 +113,13 @@ class HyperCycleClient:
     @classmethod
     def _rpc_request(cls, path, params=None, timeout=20):
         """Make a request to the RPC service on a seed host."""
+        if not client_config["seed_hosts"]:
+            # Returning None here would be indistinguishable from "every host
+            # failed", which is how the dead default went unnoticed.
+            raise AppException(
+                "No seed host configured. Set HYPERCYCLE_SEED_HOSTS=host:port "
+                "or assign client_config['seed_hosts'] before using the RPC "
+                "calls.")
         for seed_host in client_config["seed_hosts"]:
             try:
                 url = f"http://{seed_host}{path}"
