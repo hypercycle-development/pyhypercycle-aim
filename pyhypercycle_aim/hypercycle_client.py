@@ -16,17 +16,23 @@ import argparse
 from pyhypercycle_aim.exceptions import AppException
 
 
-# The seed host this shipped with was a bare AWS address that no longer exists.
-# There is no default to replace it with, so set one of these before using the
-# RPC calls:
+# A seed host is just a HyperCycle node used as an entry point for discovery -
+# it answers /rpc/search, /rpc/node/<address> and /rpc/aims, which the node
+# itself serves (controller_serve.py registers those three routes).
+#
+# This library shipped a bare AWS address that no longer exists. The node has
+# already moved to seed.hyperpg.site:80, so match it rather than inventing
+# something. Override with:
 #
 #     export HYPERCYCLE_SEED_HOSTS=host:port[,host:port...]
 #
-# or assign client_config["seed_hosts"] directly.
+# or by assigning client_config["seed_hosts"].
+DEFAULT_SEED_HOSTS = ["seed.hyperpg.site:80"]
+
 client_config = {
-    "seed_hosts": [host for host in
+    "seed_hosts": [host.strip() for host in
                    os.environ.get("HYPERCYCLE_SEED_HOSTS", "").split(",")
-                   if host.strip()],
+                   if host.strip()] or list(DEFAULT_SEED_HOSTS),
     "driver": "ethereum",
     "rpc_provider": "https://eth.llamarpc.com",
     "network": "mainnet"
