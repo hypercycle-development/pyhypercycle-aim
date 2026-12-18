@@ -6,7 +6,7 @@ import sys
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response
 
 from pyhypercycle_aim.exceptions import AppException
 

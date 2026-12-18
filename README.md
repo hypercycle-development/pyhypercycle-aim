@@ -60,9 +60,15 @@ Pick by how long a call takes.
 |---|---|
 | `SimpleServer` | Endpoints that return quickly. |
 | `SimpleQueue` | A synchronous job that blocks, such as model inference. `await self.add_job(fn, *args)` runs it off the event loop so the server stays responsive. |
-| `AsyncQueue` | Work too long to hold a connection open for, such as training. The caller gets a job number back and polls a result endpoint for it. |
 
 Most AIMs want `SimpleQueue`.
+
+⚠️ There is a third class, `AsyncQueue`, intended for work too long to hold a
+connection open for — the caller would get a job number and poll for the
+result. **It does not currently run**: `run()` registers a bare `queue_startup`
+rather than the bound method, `self.jobs` is never initialised, and `result()`
+reads a `job_number` that is not in scope. Treat it as unfinished rather than
+as an option.
 
 ## Endpoints and the manifest
 
@@ -87,8 +93,10 @@ correctly:
 - `HTMLResponseCORS(data, costs=...)`
 - `FileResponseCORS(filedata, filename, media_type=...)`
 
-`costs` is a list of cost entries, each naming a `currency` and the units used.
-A node reads it to bill the caller. An endpoint declared public need not charge.
+`costs` is passed through to a `costs` header as JSON, unexamined — the shape is
+the node's contract rather than this library's. In practice that means a list of
+entries naming a `currency` and the units used, which a node reads to bill the
+caller. An endpoint declared public need not charge.
 
 ## Also in the box
 
