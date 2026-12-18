@@ -26,7 +26,9 @@ from pyhypercycle_aim.exceptions import AppException
 #
 #     export HYPERCYCLE_SEED_HOSTS=host:port[,host:port...]
 #
-# or by assigning client_config["seed_hosts"].
+# or by assigning client_config["seed_hosts"]. ⚠️ The environment variable is
+# read at import time, so it has to be set before this module is imported;
+# assigning the list works at any point.
 DEFAULT_SEED_HOSTS = ["seed.hyperpg.site:80"]
 
 client_config = {
