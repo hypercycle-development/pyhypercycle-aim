@@ -1,3 +1,4 @@
+import os
 import sys
 import json
 import requests
@@ -12,9 +13,20 @@ from eth_account import Account
 from eth_account.messages import encode_defunct
 import argparse
 
+from pyhypercycle_aim.exceptions import AppException
 
+
+# The seed host this shipped with was a bare AWS address that no longer exists.
+# There is no default to replace it with, so set one of these before using the
+# RPC calls:
+#
+#     export HYPERCYCLE_SEED_HOSTS=host:port[,host:port...]
+#
+# or assign client_config["seed_hosts"] directly.
 client_config = {
-    "seed_hosts": ["3.17.97.74:8000"],
+    "seed_hosts": [host for host in
+                   os.environ.get("HYPERCYCLE_SEED_HOSTS", "").split(",")
+                   if host.strip()],
     "driver": "ethereum",
     "rpc_provider": "https://eth.llamarpc.com",
     "network": "mainnet"
@@ -93,6 +105,13 @@ class HyperCycleClient:
     @classmethod
     def _rpc_request(cls, path, params=None, timeout=20):
         """Make a request to the RPC service on a seed host."""
+        if not client_config["seed_hosts"]:
+            # Returning None here would be indistinguishable from "every host
+            # failed", which is how the dead default went unnoticed.
+            raise AppException(
+                "No seed host configured. Set HYPERCYCLE_SEED_HOSTS=host:port "
+                "or assign client_config['seed_hosts'] before using the RPC "
+                "calls.")
         for seed_host in client_config["seed_hosts"]:
             try:
                 url = f"http://{seed_host}{path}"
